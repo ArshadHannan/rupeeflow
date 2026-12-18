@@ -1,0 +1,8 @@
+fastapi==0.124.2
+uvicorn[standard]==0.38.0
+python-multipart==0.0.20
+firebase-admin==6.4.0
+python-dotenv==1.0.0
+gradio_client==2.7.2
+google-api-python-client==2.151.0
+google-auth-httplib2==0.2.0
