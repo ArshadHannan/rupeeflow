@@ -24,6 +24,7 @@ from app.forecaster import (
     is_chronos_configured,
     receipt_amount,
 )
+from app.pdf_parser import extract_pdf_receipt
 from app.receipt_parser import parse_paddle_markdown
 from app.retention import cleanup_expired, receipt_expire_at, receipts_window_start, short_expire_at, year_start
 
@@ -93,6 +94,37 @@ except Exception as e:
 # fields with rules. Self-hosting the model is out of scope for the MVP.
 OCR_TIMEOUT_SECONDS = 120
 OCR_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+PDF_TYPE = "application/pdf"
+MAX_PDF_BYTES = 10 * 1024 * 1024
+UNSUPPORTED_FILE_ERROR = "Only receipt images (JPG, PNG, WEBP) and PDFs can be imported."
+SCANNED_PDF_ERROR = (
+    "This PDF has no readable text (it looks like a scan or photo). "
+    "Please upload a photo or screenshot of the receipt instead."
+)
+PDF_READ_ERROR = "Couldn't read this PDF. Please upload a photo or screenshot of the receipt instead."
+
+
+class ReceiptFileError(Exception):
+    """A receipt file that cannot be extracted; the message is shown to the user."""
+
+
+def _is_pdf(mime_type: str, file_name: str | None = None) -> bool:
+    return mime_type == PDF_TYPE or (file_name or "").lower().endswith(".pdf")
+
+
+async def _extract_pdf(file_content: bytes) -> dict:
+    """Digital PDFs: text read directly (app/pdf_parser.py), no OCR and no extraction quota."""
+    if len(file_content) > MAX_PDF_BYTES:
+        raise ReceiptFileError("This PDF is too large (max 10 MB).")
+    loop = asyncio.get_running_loop()
+    try:
+        extracted = await loop.run_in_executor(None, extract_pdf_receipt, file_content)
+    except Exception as e:  # encrypted, corrupt, not really a PDF...
+        print(f"PDF extraction error: {e}")
+        raise ReceiptFileError(PDF_READ_ERROR)
+    if extracted is None:
+        raise ReceiptFileError(SCANNED_PDF_ERROR)
+    return extracted
 
 _ocr_client = None
 
@@ -419,11 +451,9 @@ async def create_receipt_job(
         return JSONResponse({"error": "User email required"}, status_code=400)
 
     mime_type = mimeType.lower()
-    if _is_ocr_configured() and mime_type not in OCR_IMAGE_TYPES:
-        return JSONResponse(
-            {"error": "Only receipt images (JPG, PNG, WEBP) can be scanned right now. PDF support is coming soon."},
-            status_code=415,
-        )
+    is_pdf = _is_pdf(mime_type, fileName)
+    if _is_ocr_configured() and not is_pdf and mime_type not in OCR_IMAGE_TYPES:
+        return JSONResponse({"error": UNSUPPORTED_FILE_ERROR}, status_code=415)
 
     active_jobs = sum(
         1 for _ in _pending_receipts_ref(userEmail)
@@ -437,7 +467,8 @@ async def create_receipt_job(
             status_code=429,
         )
 
-    if _is_ocr_configured() and not _check_and_increment_usage():
+    # PDFs are read without OCR, so they do not use the monthly OCR quota.
+    if _is_ocr_configured() and not is_pdf and not _check_and_increment_usage():
         return JSONResponse(
             {"error": "Monthly extraction limit reached. No credits remaining for this month. Please try again next month."},
             status_code=429,
@@ -471,14 +502,19 @@ async def process_receipt_job(
         return JSONResponse({"error": "Import job already finished"}, status_code=409)
 
     try:
-        if _is_ocr_configured():
-            file_content = await file.read()
-            mime_type = (file.content_type or "").lower()
+        file_content = await file.read()
+        mime_type = (file.content_type or "").lower()
+        if _is_pdf(mime_type, file.filename):
+            extracted = await _extract_pdf(file_content)
+        elif _is_ocr_configured():
             suffix = "." + mime_type.split("/")[-1]
             extracted = await _extract_with_paddle_ocr(file_content, suffix)
         else:
-            await file.read()
             extracted = FAKE_EXTRACTED_RECEIPT
+    except ReceiptFileError as e:
+        error = str(e)
+        _update_job_if_exists(ref, {"status": "failed", "error": error})
+        return {"jobId": job_id, "status": "failed", "error": error}
     except asyncio.TimeoutError:
         print(f"PaddleOCR extraction timed out (job {job_id})")
         error = "Receipt scanning took too long. Please try again or enter details manually."
@@ -685,11 +721,19 @@ async def extract_receipt(
 
         file = uploaded_files[0]
         mime_type = (file.content_type or "").lower()
+        if _is_pdf(mime_type, file.filename):
+            try:
+                extracted = await _extract_pdf(await file.read())
+            except ReceiptFileError as e:
+                return JSONResponse({"error": str(e)}, status_code=422)
+            return {
+                "status": "extracted",
+                "userEmail": userEmail,
+                "receiptName": file.filename or "receipt",
+                "extractedReceipt": extracted,
+            }
         if mime_type not in OCR_IMAGE_TYPES:
-            return JSONResponse(
-                {"error": "Only receipt images (JPG, PNG, WEBP) can be scanned right now. PDF support is coming soon."},
-                status_code=415,
-            )
+            return JSONResponse({"error": UNSUPPORTED_FILE_ERROR}, status_code=415)
 
         if not _check_and_increment_usage():
             return JSONResponse(
