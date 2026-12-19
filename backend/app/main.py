@@ -25,7 +25,7 @@ from app.forecaster import (
     receipt_amount,
 )
 from app.receipt_parser import parse_paddle_markdown
-from app.retention import receipt_expire_at, receipts_window_start, short_expire_at, year_start
+from app.retention import cleanup_expired, receipt_expire_at, receipts_window_start, short_expire_at, year_start
 
 load_dotenv()
 
@@ -624,6 +624,36 @@ async def get_forecast(
     except Exception as e:
         print(f"Error building forecast: {e}")
         return JSONResponse({"error": "Unable to build forecast"}, status_code=500)
+
+
+def verify_cron_secret(
+    authorization: Annotated[str | None, Header()] = None,
+) -> None:
+    """Vercel cron sends "Authorization: Bearer <CRON_SECRET>" when CRON_SECRET is set."""
+    cron_secret = os.getenv("CRON_SECRET")
+    if not cron_secret:
+        if os.getenv("VERCEL"):
+            raise HTTPException(status_code=503, detail="Cron secret is not configured.")
+        return  # local development
+    if not authorization or not secrets.compare_digest(authorization, f"Bearer {cron_secret}"):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+@app.get("/cron/cleanup")
+def cron_cleanup(
+    dry_run: bool = Query(False),
+    _: Annotated[None, Depends(verify_cron_secret)] = None,
+) -> dict:
+    """Daily deletion of expired receipts, pending receipts and processed emails (see app/retention.py)."""
+    if not db:
+        return JSONResponse({"error": "Firebase not initialized"}, status_code=500)
+    try:
+        result = cleanup_expired(db, dry_run=dry_run)
+        print(f"Cleanup: {result}")
+        return result
+    except Exception as e:
+        print(f"Cleanup failed: {e}")
+        return JSONResponse({"error": "Cleanup failed"}, status_code=500)
 
 
 @app.get("/health")

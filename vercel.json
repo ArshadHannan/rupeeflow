@@ -11,5 +11,11 @@
             "routePrefix": "/_/backend",
             "framework": "fastapi"
         }
-    }
+    },
+    "crons": [
+        {
+            "path": "/_/backend/cron/cleanup",
+            "schedule": "0 21 * * *"
+        }
+    ]
 }
