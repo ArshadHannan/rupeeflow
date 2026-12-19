@@ -24,6 +24,14 @@ from app.forecaster import (
     is_chronos_configured,
     receipt_amount,
 )
+from app.email_receipts import (
+    body_lines,
+    empty_receipt,
+    gmail_parts,
+    has_amount,
+    parse_email_body,
+    pick_source,
+)
 from app.pdf_parser import extract_pdf_receipt
 from app.receipt_parser import parse_paddle_markdown
 from app.retention import cleanup_expired, receipt_expire_at, receipts_window_start, short_expire_at, year_start
@@ -205,6 +213,53 @@ RECEIPT_JOB_ACTIVE_CAP = 3
 RECEIPT_JOB_STALE_SECONDS = 300
 
 
+EMAIL_NO_RECEIPT_NOTE = "No receipt was found in this email. Enter the details manually."
+EMAIL_READ_ERROR_NOTE = "Couldn't read this email automatically. Enter the details manually."
+EMAIL_QUOTA_NOTE = "The monthly scanning limit is reached, so the attached image was not scanned. Enter the details manually."
+
+
+def _received_date(msg: dict) -> str:
+    """Date the email arrived (Sri Lanka time), as YYYY-MM-DD."""
+    try:
+        received = datetime.utcfromtimestamp(int(msg.get("internalDate", 0)) / 1000)
+        return (received + timedelta(hours=5, minutes=30)).date().isoformat()
+    except (TypeError, ValueError):
+        return ""
+
+
+async def _extract_email_receipt(gmail, msg: dict) -> tuple[dict, str | None]:
+    """(extracted receipt, note for the user or None) for one email.
+
+    Source order: PDF attachment (text, no OCR) > image attachment (OCR) >
+    email body (HTML/text parsed like PDF text). When nothing usable is found
+    the receipt is left blank with a note, so the user can enter it manually.
+    """
+    received = _received_date(msg)
+    kind, part = pick_source(gmail_parts(gmail, msg))
+
+    if kind == "pdf":
+        try:
+            extracted = await _extract_pdf(part.data)
+        except ReceiptFileError as e:
+            return empty_receipt(date=received), f"Attached PDF: {e}"
+    elif kind == "image":
+        if not _is_ocr_configured():
+            extracted = FAKE_EXTRACTED_RECEIPT  # local development without OCR
+        elif not _check_and_increment_usage():
+            return empty_receipt(date=received), EMAIL_QUOTA_NOTE
+        else:
+            extracted = await _extract_with_paddle_ocr(part.data, "." + part.mime_type.split("/")[-1])
+    elif kind in ("html", "text"):
+        extracted = parse_email_body(body_lines(kind, part), received)
+    else:
+        return empty_receipt(date=received), EMAIL_NO_RECEIPT_NOTE
+
+    if not has_amount(extracted):
+        # No total and no priced items: probably not a receipt (or one we cannot read).
+        return empty_receipt(date=extracted.get("date") or received), EMAIL_NO_RECEIPT_NOTE
+    return {**extracted, "date": extracted.get("date") or received}, None
+
+
 def _get_gmail_service():
     from google.oauth2.credentials import Credentials
     from google.auth.transport.requests import Request
@@ -305,12 +360,11 @@ async def gmail_webhook(
             if db.collection("processed_emails").document(gmail_msg_id).get().exists:
                 continue
 
-            # 6. Get From: and Subject headers
+            # 6. Get the full message (headers, body and attachment references)
             msg = gmail.users().messages().get(
                 userId="me",
                 id=gmail_msg_id,
-                format="metadata",
-                metadataHeaders=["From", "Subject"],
+                format="full",
             ).execute()
 
             headers = {
@@ -343,25 +397,40 @@ async def gmail_webhook(
                 )
                 continue
 
-            # 9. Create pending receipt with fake data
-            db.collection("users").document(from_email).collection("pending_receipts").add({
+            # 9. Show the email in pending receipts right away ("processing")
+            _, job_ref = db.collection("users").document(from_email).collection("pending_receipts").add({
                 "source": "email",
                 "from_email": from_email,
                 "subject": subject,
                 "gmail_message_id": gmail_msg_id,
-                "status": "pending",
+                "status": "processing",
                 "created_at": datetime.utcnow().isoformat(),
                 "expire_at": short_expire_at(),
-                "extracted_data": FAKE_EXTRACTED_RECEIPT,
             })
 
-            # 10. Mark message as processed
+            # 10. Mark the message as processed before the (possibly slow) extraction,
+            # so a Pub/Sub redelivery during OCR does not import it twice.
             db.collection("processed_emails").document(gmail_msg_id).set({
                 "status": "processed",
                 "from": from_email,
                 "created_at": datetime.utcnow().isoformat(),
                 "expire_at": short_expire_at(),
             })
+
+            # 11. Extract the receipt and make it ready for review
+            try:
+                extracted, note = await _extract_email_receipt(gmail, msg)
+            except Exception as e:  # OCR timeout, Gmail attachment error, parser bug...
+                print(f"Email receipt extraction error ({gmail_msg_id}): {e!r}")
+                extracted, note = empty_receipt(date=_received_date(msg)), EMAIL_READ_ERROR_NOTE
+            update = {
+                "status": "pending",
+                "extracted_data": extracted,
+                "completed_at": datetime.utcnow().isoformat(),
+            }
+            if note:
+                update["extraction_note"] = note
+            _update_job_if_exists(job_ref, update)
 
     except Exception as e:
         print(f"Gmail webhook processing error: {e}")

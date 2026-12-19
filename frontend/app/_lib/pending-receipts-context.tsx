@@ -33,6 +33,8 @@ export type PendingReceipt = {
   file_name?: string;
   error?: string;
   extracted_data?: ExtractedReceipt;
+  /** Set when details could not be (fully) extracted, e.g. an email with no receipt in it. */
+  extraction_note?: string;
 };
 
 /** Result of starting an import: a background job, or (fake-data mode) the receipt itself. */

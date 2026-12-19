@@ -133,6 +133,11 @@ export default function PendingReceiptsModal() {
             {saveError}
           </Alert>
         ) : null}
+        {selected.extraction_note ? (
+          <Alert className="mb-4" variant="info">
+            {selected.extraction_note}
+          </Alert>
+        ) : null}
         <ReceiptDetailsForm
           errors={form.errors}
           finalTotal={form.finalTotal}
@@ -217,11 +222,11 @@ function PendingReceiptRow({
         : receipt.extracted_data?.storeName || "Receipt ready for review"
     : receipt.subject || "No subject";
 
-  const subtitle = isUpload
-    ? isFailed
-      ? receipt.error ?? receipt.file_name
-      : receipt.file_name
-    : receipt.from_email;
+  const subtitle = isFailed
+    ? receipt.error ?? (isUpload ? receipt.file_name : receipt.from_email)
+    : isUpload
+      ? receipt.file_name
+      : receipt.from_email;
 
   return (
     <div

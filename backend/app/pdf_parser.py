@@ -103,6 +103,8 @@ def parse_pdf_lines(lines: list[str]) -> dict:
     found: dict[str, float] = {}
     paid_total: float | None = None
     in_items = False  # between the column header line and the first totals line
+    loose: list[dict] = []  # unlabelled "label amount" lines before any total, when there is no header
+    seen_total = False
     last_line_was_item = False
     pending_label = ""  # label printed on the line(s) above a bare amount ("TOTAL PAID AMOUNT" / "LKR 2831.00")
 
@@ -152,11 +154,14 @@ def parse_pdf_lines(lines: list[str]) -> dict:
             kind = None  # a long item description that happens to contain "tax", "service", ...
         if kind:
             in_items = False  # totals start: no more items
+            seen_total = seen_total or kind != "ignore"
             last_line_was_item = False
             if kind != "ignore":
                 add_total(kind, amount)
             continue
         if not in_items or not label:
+            if label and not seen_total and not items:
+                loose.append({"item": label, "quantity": "1", "amount": _fmt(abs(amount))})
             last_line_was_item = False
             continue
 
@@ -173,6 +178,20 @@ def parse_pdf_lines(lines: list[str]) -> dict:
 
     if "total" not in found and paid_total is not None:
         found["total"] = paid_total
+
+    if not items and loose:
+        # No column header (e.g. "Base fare 250.00 / Distance charge 812.50 / Total fare 1,102.50"):
+        # use the amount lines above the totals as items, but only if they add up,
+        # so stray amounts elsewhere on the page are not mistaken for items.
+        expected = found.get("subtotal")
+        if expected is None and "total" in found:
+            expected = (
+                found["total"] - found.get("tax", 0) - found.get("serviceCharge", 0)
+                - found.get("deliveryFee", 0) + found.get("discount", 0)
+            )
+        loose_sum = sum(float(i["amount"]) for i in loose)
+        if expected is not None and abs(loose_sum - expected) < 0.01:
+            items = loose
 
     store = _store_name(lines)
     items_sum = sum(float(i["amount"]) for i in items)
