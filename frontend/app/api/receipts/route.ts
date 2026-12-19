@@ -16,10 +16,12 @@ function getFakeReceiptsResponse(userEmail: string): ReceiptsResponse {
   return {
     ...fakeReceiptsData,
     receipts,
-    total_spent: receipts.reduce(
-      (total, receipt) => total + (receipt.total_amount_value ?? 0),
-      0,
-    ),
+    // Like the backend: total spent this calendar year.
+    total_spent: receipts
+      .filter((receipt) =>
+        String(receipt.created_at ?? "").startsWith(String(new Date().getFullYear())),
+      )
+      .reduce((total, receipt) => total + (receipt.total_amount_value ?? 0), 0),
     data_source: "fake",
   };
 }

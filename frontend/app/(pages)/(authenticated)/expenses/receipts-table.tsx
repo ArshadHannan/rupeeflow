@@ -128,18 +128,20 @@ export default function ReceiptsTable({
       minute: "2-digit",
     });
 
+  const currentYear = new Date().getFullYear();
+  const retentionNote = "Receipts are kept for 13 months (this month and the 12 before it)";
   const statHint = isFiltered
     ? `${filteredReceipts.length} of ${receipts.length} receipts shown`
-    : `${receipts.length} receipt${receipts.length === 1 ? "" : "s"} saved`;
+    : `${receipts.length} receipt${receipts.length === 1 ? "" : "s"} saved · ${retentionNote}`;
 
   if (receipts.length === 0) {
     return (
       <div className="space-y-6">
         <StatCard
           accent
-          hint="Across all saved receipts"
+          hint={retentionNote}
           icon={<ReceiptIcon className="size-5" strokeWidth={1.75} />}
-          label="Total expenses"
+          label={`Spent in ${currentYear}`}
           value={formatTotal(totalSpent)}
         />
         <EmptyState
@@ -157,7 +159,7 @@ export default function ReceiptsTable({
         accent
         hint={statHint}
         icon={<ReceiptIcon className="size-5" strokeWidth={1.75} />}
-        label="Total expenses"
+        label={isFiltered ? "Total expenses" : `Spent in ${currentYear}`}
         value={formatTotal(isFiltered ? filteredTotalSpent : totalSpent)}
       />
 

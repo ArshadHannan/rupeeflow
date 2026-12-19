@@ -183,6 +183,9 @@ export default function PendingReceiptsModal() {
           ))}
         </div>
       )}
+      <p className="mt-4 text-center text-xs text-text-tertiary">
+        Pending receipts are cleared automatically after 30 days.
+      </p>
     </Modal>
   );
 }
