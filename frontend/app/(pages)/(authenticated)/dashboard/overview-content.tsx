@@ -7,10 +7,12 @@ import {
   buildMonthlyExpenseChart,
   getChartXAxisTickDays,
   getPredictedEndOfMonthSpend,
+  type DailyForecast,
 } from "../../../_lib/expense-chart-utils";
 import { useAccount } from "../../../_lib/use-account";
+import { useForecast } from "../../../_lib/use-forecast";
 import { useReceipts } from "../../../_lib/use-receipts";
-import { ExpenseChartLine } from "../../../_components/expense-chart-line";
+import { ExpenseChartLine, FORECAST_COLOR } from "../../../_components/expense-chart-line";
 import { Alert } from "../../../_components/ui/alert";
 import { Badge } from "../../../_components/ui/badge";
 import { Card, CardDescription, CardHeader, CardTitle } from "../../../_components/ui/card";
@@ -36,6 +38,14 @@ function monthKeyToLabel(monthKey: string) {
 export default function OverviewContent({ userEmail }: OverviewContentProps) {
   const { loading: accountLoading, monthlyBudget } = useAccount();
   const { dataSource, error, loading, receipts } = useReceipts(userEmail);
+  // Not awaited for the loading state: a cold forecast Space can take a while,
+  // so the dashboard renders first and the forecast line appears when ready.
+  const { forecast } = useForecast();
+
+  const dailyForecast = useMemo<DailyForecast>(
+    () => new Map((forecast?.daily ?? []).map((d) => [d.date, d.p50])),
+    [forecast],
+  );
 
   const currentMonthKey = toMonthKey(new Date());
   const [selectedMonth, setSelectedMonth] = useState(currentMonthKey);
@@ -47,10 +57,17 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
       monthSet.add(toMonthKey(new Date(receipt.created_at)));
     }
 
+    // Upcoming months that the forecast covers in full (next 3 months).
+    for (const date of dailyForecast.keys()) {
+      const monthKey = date.slice(0, 7);
+      if (monthKey > currentMonthKey) monthSet.add(monthKey);
+    }
+
     return Array.from(monthSet).sort().reverse();
-  }, [receipts, currentMonthKey]);
+  }, [receipts, currentMonthKey, dailyForecast]);
 
   const isCurrentMonth = selectedMonth === currentMonthKey;
+  const isFutureMonth = selectedMonth > currentMonthKey;
 
   const referenceDate = useMemo(() => {
     if (isCurrentMonth) return new Date();
@@ -97,9 +114,18 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
   const monthlyBudgetLimit = monthlyBudget ?? 0;
 
   const chartPoints = useMemo(
-    () => buildMonthlyExpenseChart(receipts, monthlyBudgetLimit, referenceDate),
-    [monthlyBudgetLimit, receipts, referenceDate],
+    () =>
+      buildMonthlyExpenseChart(
+        receipts,
+        monthlyBudgetLimit,
+        referenceDate,
+        dailyForecast,
+        isFutureMonth,
+      ),
+    [monthlyBudgetLimit, receipts, referenceDate, dailyForecast, isFutureMonth],
   );
+
+  const hasForecastLine = chartPoints.some((p) => p.forecastCumulative !== null);
 
   const chartXAxisTickDays = useMemo(
     () => getChartXAxisTickDays(chartPoints, referenceDate),
@@ -117,7 +143,12 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
   }, [chartPoints, referenceDate]);
 
   const hasDataForMonth = useMemo(
-    () => chartPoints.some((p) => p.cumulativeSpent !== null && p.cumulativeSpent > 0),
+    () =>
+      chartPoints.some(
+        (p) =>
+          (p.cumulativeSpent !== null && p.cumulativeSpent > 0) ||
+          (p.forecastCumulative !== null && p.forecastCumulative > 0),
+      ),
     [chartPoints],
   );
 
@@ -148,6 +179,7 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
               <option key={monthKey} value={monthKey}>
                 {monthKeyToLabel(monthKey)}
                 {monthKey === currentMonthKey ? " (current)" : ""}
+                {monthKey > currentMonthKey ? " (forecast)" : ""}
               </option>
             ))}
           </select>
@@ -166,12 +198,22 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
         />
         <StatCard
           hint={
-            isCurrentMonth
-              ? "Estimated total spend by month end"
-              : `Full month total for ${selectedMonthLabel}`
+            isFutureMonth
+              ? `Forecast total spend for ${selectedMonthLabel}`
+              : isCurrentMonth
+                ? hasForecastLine
+                  ? "Forecast total by month end"
+                  : "Estimated total by month end (straight-line)"
+                : `Full month total for ${selectedMonthLabel}`
           }
           icon={<TrendingUp className="size-5" strokeWidth={1.75} />}
-          label={isCurrentMonth ? "Predicted end-of-month" : "Month total"}
+          label={
+            isFutureMonth
+              ? "Forecast total"
+              : isCurrentMonth
+                ? "Predicted end-of-month"
+                : "Month total"
+          }
           trend={{
             positive: predictedEndOfMonth < monthlyBudgetLimit,
             value:
@@ -182,7 +224,11 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
           value={formatAmount(predictedEndOfMonth)}
         />
         <StatCard
-          hint={`${budgetUsedPercent}% of budget used · ${dataSource === "fake" ? "demo data" : "live data"}`}
+          hint={
+            isFutureMonth
+              ? "This month hasn't started yet"
+              : `${budgetUsedPercent}% of budget used · ${dataSource === "fake" ? "demo data" : "live data"}`
+          }
           icon={<span className="text-sm font-semibold tracking-tight">Rs</span>}
           label={isCurrentMonth ? "Spent this month" : `Spent in ${selectedMonthLabel}`}
           value={formatAmount(monthlySpent)}
@@ -296,9 +342,13 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
           <div>
             <CardTitle>Expense trend</CardTitle>
             <CardDescription>
-              {isCurrentMonth
-                ? "Cumulative spending this month vs budget pace"
-                : `Cumulative spending in ${selectedMonthLabel} vs budget pace`}
+              {isFutureMonth
+                ? `Forecast cumulative spending for ${selectedMonthLabel} vs budget pace`
+                : isCurrentMonth
+                  ? hasForecastLine
+                    ? "Cumulative spending this month vs budget pace, with forecast to month end"
+                    : "Cumulative spending this month vs budget pace"
+                  : `Cumulative spending in ${selectedMonthLabel} vs budget pace`}
             </CardDescription>
             <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-text-secondary">
               <span className="inline-flex items-center gap-2">
@@ -315,6 +365,16 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
                 />
                 Spent
               </span>
+              {hasForecastLine ? (
+                <span className="inline-flex items-center gap-2">
+                  <span
+                    aria-hidden
+                    className="inline-block h-0 w-6 border-t-2 border-dotted"
+                    style={{ borderColor: FORECAST_COLOR }}
+                  />
+                  Forecast
+                </span>
+              ) : null}
             </div>
           </div>
         </CardHeader>
@@ -322,7 +382,7 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
         {hasDataForMonth ? (
           <div className="relative h-[300px] w-full overflow-visible">
             <LineChart
-              colors={["#c65d12", "#59b655"]}
+              colors={["#c65d12", "#59b655", FORECAST_COLOR]}
               grid={{ horizontal: true, vertical: false }}
               hideLegend
               margin={{ bottom: 4, left: 4, right: 20, top: 12 }}
@@ -335,10 +395,17 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
                         strokeDasharray: "8 6",
                         strokeWidth: 2.5,
                       }
-                    : {
-                        stroke: "#59b655",
-                        strokeWidth: 2.5,
-                      },
+                    : ownerState.seriesId === "forecast"
+                      ? {
+                          stroke: FORECAST_COLOR,
+                          strokeDasharray: "2 6",
+                          strokeLinecap: "round",
+                          strokeWidth: 3,
+                        }
+                      : {
+                          stroke: "#59b655",
+                          strokeWidth: 2.5,
+                        },
               }}
               series={[
                 {
@@ -361,6 +428,20 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
                   valueFormatter: (value) =>
                     value === null ? "" : `${value.toLocaleString("en-US")} Rs`,
                 },
+                ...(hasForecastLine
+                  ? [
+                      {
+                        curve: "linear" as const,
+                        connectNulls: false,
+                        data: chartPoints.map((point) => point.forecastCumulative),
+                        id: "forecast",
+                        label: "Forecast",
+                        showMark: false,
+                        valueFormatter: (value: number | null) =>
+                          value === null ? "" : `${value.toLocaleString("en-US")} Rs`,
+                      },
+                    ]
+                  : []),
               ]}
               sx={{
                 [`& .${lineClasses.area}[data-series="spent"]`]: {
@@ -423,7 +504,9 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
         ) : (
           <div className="flex h-[300px] items-center justify-center">
             <p className="text-sm text-text-tertiary">
-              No receipts recorded for {selectedMonthLabel}.
+              {isFutureMonth
+                ? `No forecast available for ${selectedMonthLabel} yet.`
+                : `No receipts recorded for ${selectedMonthLabel}.`}
             </p>
           </div>
         )}
