@@ -40,6 +40,8 @@ FORECAST_TIMEOUT_SECONDS = 60
 CHRONOS2_MODEL = "amazon/chronos-2"
 BOLT_MODEL = "amazon/chronos-bolt-small"
 Z_90 = 1.2816  # z-score of the 90th percentile
+MIN_PROFILE_WEEKS = 4  # weekday shaping of the dashboard line needs this much history
+PROFILE_SHRINK = 0.2  # blend of the weekday profile with an even split
 
 # ---- Sri Lankan calendar factors (known in advance, counted per week) ----
 PAYDAY_DOM = 25  # typical Sri Lankan salary day
@@ -246,19 +248,47 @@ def _monthly(pred: dict, months: list[tuple[str, int, int]], model: str) -> tupl
     return rows, _range(*total)
 
 
-def _daily_expected(pred: dict, model: str, today: date, days: int) -> list[dict]:
+def weekday_profile(history: list[float], today: date) -> list[float] | None:
+    """Share of a typical week's spending that falls on each weekday (Mon=0 .. Sun=6).
+
+    Learned from the daily history (which ends yesterday). Returns None, meaning
+    "split weeks evenly", when there are fewer than MIN_PROFILE_WEEKS of history.
+    The profile is shrunk slightly towards an even split (PROFILE_SHRINK), so a
+    weekday with no spending in the history still gets a small share.
+    """
+    if len(history) < MIN_PROFILE_WEEKS * 7 or sum(history) <= 0:
+        return None
+    yesterday = today - timedelta(days=1)
+    totals, counts = [0.0] * 7, [0] * 7
+    for i, value in enumerate(history):
+        weekday = (yesterday - timedelta(days=len(history) - 1 - i)).weekday()
+        totals[weekday] += value
+        counts[weekday] += 1
+    means = [totals[w] / counts[w] if counts[w] else 0.0 for w in range(7)]
+    week = sum(means)
+    if week <= 0:
+        return None
+    return [(1 - PROFILE_SHRINK) * m / week + PROFILE_SHRINK / 7 for m in means]
+
+
+def _daily_expected(
+    pred: dict, model: str, today: date, days: int, profile: list[float] | None
+) -> list[dict]:
     """Expected (p50) spend per day from tomorrow, for the dashboard's forecast line.
 
-    Chronos forecasts weekly totals; each week is spread evenly over its 7 days.
+    The models forecast weekly totals. Each forecast week holds every weekday
+    once, so it is split across its days by the user's weekday profile (or
+    evenly without one). Weekly and monthly totals are unchanged; only the
+    pattern inside the week is shaped. The daily values are a display of the
+    weekly forecast, not daily forecasts.
     """
     tomorrow = today + timedelta(days=1)
     rows = []
     for offset in range(days):
-        if model == "baseline":
-            value = pred["mean"][offset]
-        else:
-            value = pred["p50"][offset // 7] / 7
-        rows.append({"date": (tomorrow + timedelta(days=offset)).isoformat(), "p50": round(value, 2)})
+        day = tomorrow + timedelta(days=offset)
+        week_total = pred["mean"][offset] * 7 if model == "baseline" else pred["p50"][offset // 7]
+        share = profile[day.weekday()] if profile else 1 / 7
+        rows.append({"date": day.isoformat(), "p50": round(week_total * share, 2)})
     return rows
 
 
@@ -311,6 +341,7 @@ def build_forecast(receipts: list[dict], today: date | None = None) -> dict:
         pred = baseline_daily(history, horizon)
 
     rows, annual = _monthly(pred, months, model)
+    profile = weekday_profile(history, today)
     daily_days = months[DAILY_MONTHS - 1][1] + months[DAILY_MONTHS - 1][2]
     return {
         **base,
@@ -318,7 +349,8 @@ def build_forecast(receipts: list[dict], today: date | None = None) -> dict:
         "model": model,
         "fallback_reason": fallback_reason,
         "months": rows,
-        "daily": _daily_expected(pred, model, today, daily_days),
+        "daily": _daily_expected(pred, model, today, daily_days, profile),
+        "daily_shape": "weekday profile" if profile else "even",
         "annual": annual,
     }
 
