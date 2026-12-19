@@ -25,6 +25,7 @@ from app.forecaster import (
     receipt_amount,
 )
 from app.receipt_parser import parse_paddle_markdown
+from app.retention import receipt_expire_at, receipts_window_start, short_expire_at, year_start
 
 load_dotenv()
 
@@ -291,7 +292,7 @@ async def gmail_webhook(
             user_doc = db.collection("users").document(from_email).get()
             if not user_doc.exists:
                 db.collection("processed_emails").document(gmail_msg_id).set(
-                    {"status": "unknown_user", "from": from_email, "created_at": datetime.utcnow().isoformat()}
+                    {"status": "unknown_user", "from": from_email, "created_at": datetime.utcnow().isoformat(), "expire_at": short_expire_at()}
                 )
                 continue
 
@@ -306,7 +307,7 @@ async def gmail_webhook(
             )
             if pending_count >= PENDING_RECEIPT_CAP:
                 db.collection("processed_emails").document(gmail_msg_id).set(
-                    {"status": "rate_limited", "from": from_email, "created_at": datetime.utcnow().isoformat()}
+                    {"status": "rate_limited", "from": from_email, "created_at": datetime.utcnow().isoformat(), "expire_at": short_expire_at()}
                 )
                 continue
 
@@ -318,6 +319,7 @@ async def gmail_webhook(
                 "gmail_message_id": gmail_msg_id,
                 "status": "pending",
                 "created_at": datetime.utcnow().isoformat(),
+                "expire_at": short_expire_at(),
                 "extracted_data": FAKE_EXTRACTED_RECEIPT,
             })
 
@@ -326,6 +328,7 @@ async def gmail_webhook(
                 "status": "processed",
                 "from": from_email,
                 "created_at": datetime.utcnow().isoformat(),
+                "expire_at": short_expire_at(),
             })
 
     except Exception as e:
@@ -356,6 +359,7 @@ async def get_pending_receipts(
         receipts = []
         for doc in docs:
             data = doc.to_dict()
+            data.pop("expire_at", None)
             data["id"] = doc.id
 
             # A job whose worker died (timeout, redeploy) would stay "processing"
@@ -444,6 +448,7 @@ async def create_receipt_job(
         "file_name": fileName or "receipt",
         "status": "processing",
         "created_at": datetime.utcnow().isoformat(),
+        "expire_at": short_expire_at(),
     })
     return {"jobId": ref.id, "status": "processing"}
 
@@ -736,10 +741,12 @@ async def save_receipt(
         "total_amount": receipt_totals["total"],
         "total_amount_value": total_amount_value,
     }
+    # Firestore TTL deletes the receipt once it leaves the 13-month window.
+    expire_at = receipt_expire_at(receipt_data["created_at"])
 
     try:
         db.collection("users").document(receipt.userEmail).collection("receipts").add(
-            receipt_data
+            {**receipt_data, "expire_at": expire_at}
         )
         db.collection("users").document(receipt.userEmail).set(
             {"total_spent": firestore.Increment(total_amount_value)},
@@ -922,10 +929,13 @@ async def get_receipts(
         )
 
     try:
+        today = date.today()
+        # Only the retention window (this month + the 12 before it) is read.
         receipts_ref = (
             db.collection("users")
             .document(userEmail)
             .collection("receipts")
+            .where("created_at", ">=", receipts_window_start(today))
             .order_by("created_at", direction="DESCENDING")
             .stream()
         )
@@ -933,18 +943,28 @@ async def get_receipts(
         receipts = []
         for doc in receipts_ref:
             receipt = doc.to_dict()
+            receipt.pop("expire_at", None)
             receipt["id"] = doc.id
             receipts.append(receipt)
 
-        user_doc = db.collection("users").document(userEmail).get()
-        user_data = user_doc.to_dict() or {}
-        total_spent = user_data.get("total_spent", 0)
+        # Total spent this calendar year.
+        start_of_year = year_start(today)
+        total_spent = round(
+            sum(
+                receipt_amount(r)
+                for r in receipts
+                if str(r.get("created_at", ""))[:10] >= start_of_year
+            ),
+            2,
+        )
 
         return {
             "status": "success",
             "count": len(receipts),
             "receipts": receipts,
             "total_spent": total_spent,
+            "total_spent_year": today.year,
+            "retention_start": receipts_window_start(today),
         }
     except Exception as e:
         print(f"Error fetching receipts: {e}")
