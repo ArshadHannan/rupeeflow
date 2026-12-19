@@ -617,7 +617,7 @@ async def get_forecast(
     userEmail: str = Query(...),
     _: Annotated[None, Depends(verify_backend_api_secret)] = None,
 ) -> dict:
-    """12-month spending forecast from the last 3 months of receipts."""
+    """12-month spending forecast from up to the last 6 months of receipts."""
     if not db:
         return JSONResponse({"error": "Firebase not initialized"}, status_code=500)
     if not userEmail:
@@ -643,7 +643,7 @@ async def get_forecast(
             (str(r.get("created_at", ""))[:10], receipt_amount(r)) for r in receipts
         )
         cache_key = hashlib.sha1(
-            json.dumps(["v5", today.isoformat(), is_chronos_configured(), fingerprint]).encode()
+            json.dumps(["v6", today.isoformat(), is_chronos_configured(), fingerprint]).encode()
         ).hexdigest()
         cached = (user_ref.get().to_dict() or {}).get("forecast_cache") or {}
         if cached.get("key") == cache_key:

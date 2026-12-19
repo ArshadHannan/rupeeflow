@@ -1,4 +1,4 @@
-"""Spending forecast: last 3 months of spending -> next 12 months.
+"""Spending forecast: up to the last 6 months of spending -> next 12 months.
 
 Models, tried in order (all on the Hugging Face Space FORECAST_SPACE):
 1. Chronos-2 with Sri Lankan calendar factors per week (Poya days, festive
@@ -8,7 +8,9 @@ Models, tried in order (all on the Hugging Face Space FORECAST_SPACE):
 3. Mean-based baseline (Space not configured, asleep, failing or too slow,
    or history too short).
 
-Models are fed WEEKLY totals (13 weeks in, ~56 weeks out). Daily input was tried first and
+Models are fed WEEKLY totals (up to 26 weeks in, ~56 weeks out). 26 weeks of
+context beat 13 in the real-data evaluation (docs/forecasting-notes.md, entry 16);
+users with less history use what they have (minimum MIN_CHRONOS_WEEKS). Daily input was tried first and
 dropped: ~40% of days have no spending, so daily p10 was 0 (monthly p10 = 0)
 and summed daily medians fell well below the real monthly total.
 Weekly totals are rarely zero, and 56 weeks fits Chronos-Bolt's native
@@ -31,7 +33,7 @@ import statistics
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import date, datetime, timedelta
 
-HISTORY_DAYS = 91  # 13 full weeks
+HISTORY_DAYS = 182  # 26 full weeks (about 6 months)
 MIN_HISTORY_DAYS = 28
 MIN_CHRONOS_WEEKS = 7  # the Space rejects shorter series; baseline below this
 FORECAST_MONTHS = 12
@@ -95,7 +97,7 @@ def receipt_date(receipt: dict) -> date | None:
 def build_daily_history(
     receipts: list[dict], today: date, first_receipt: date | None
 ) -> list[float]:
-    """Daily totals for up to the last 91 days (13 weeks), ending yesterday.
+    """Daily totals for up to the last 182 days (26 weeks), ending yesterday.
 
     Days before the user's first receipt are left out: they mean "no data",
     not "spent nothing", and would drag the forecast towards zero.

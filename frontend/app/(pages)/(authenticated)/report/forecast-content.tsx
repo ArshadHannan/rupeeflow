@@ -91,7 +91,7 @@ export default function ForecastContent() {
               {forecast.data_source === "fake" ? <Badge variant="muted">demo data</Badge> : null}
             </div>
             <CardDescription>
-              Monthly spend forecast from your last 3 months of expenses. The
+              Monthly spend forecast from up to your last 6 months of expenses. The
               shaded band is the likely range (10th–90th percentile).
             </CardDescription>
           </div>
