@@ -1,10 +1,11 @@
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
 import secrets
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Annotated
 from dotenv import load_dotenv
 
@@ -16,6 +17,13 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 from google.api_core import exceptions as gcp_exceptions
 
+from app.forecaster import (
+    HISTORY_DAYS,
+    RETRYABLE_FALLBACKS,
+    build_forecast,
+    is_chronos_configured,
+    receipt_amount,
+)
 from app.receipt_parser import parse_paddle_markdown
 
 load_dotenv()
@@ -561,6 +569,56 @@ FAKE_EXTRACTED_RECEIPT = {
         "total": "6250",
     },
 }
+
+
+@app.get("/forecast")
+async def get_forecast(
+    userEmail: str = Query(...),
+    _: Annotated[None, Depends(verify_backend_api_secret)] = None,
+) -> dict:
+    """12-month spending forecast from the last 3 months of receipts."""
+    if not db:
+        return JSONResponse({"error": "Firebase not initialized"}, status_code=500)
+    if not userEmail:
+        return JSONResponse({"error": "User email required"}, status_code=400)
+
+    try:
+        user_ref = db.collection("users").document(userEmail)
+        receipts_ref = user_ref.collection("receipts")
+        today = date.today()
+        window_start = (today - timedelta(days=HISTORY_DAYS + 1)).isoformat()
+
+        receipts = [
+            doc.to_dict()
+            for doc in receipts_ref.where("created_at", ">=", window_start).stream()
+        ]
+        first = list(receipts_ref.order_by("created_at").limit(1).stream())
+        if first:
+            # Only its date matters (to trim days before the first receipt).
+            receipts.append({**first[0].to_dict(), "total_amount_value": 0})
+
+        # Reuse today's forecast unless the receipts changed.
+        fingerprint = sorted(
+            (str(r.get("created_at", ""))[:10], receipt_amount(r)) for r in receipts
+        )
+        cache_key = hashlib.sha1(
+            json.dumps(["v4", today.isoformat(), is_chronos_configured(), fingerprint]).encode()
+        ).hexdigest()
+        cached = (user_ref.get().to_dict() or {}).get("forecast_cache") or {}
+        if cached.get("key") == cache_key:
+            return {**cached["result"], "cached": True}
+
+        result = build_forecast(receipts, today)
+        result["generated_at"] = datetime.utcnow().isoformat()
+
+        # Don't cache a fallback caused by a Space failure, so the next visit retries Chronos-2.
+        if result.get("fallback_reason") not in RETRYABLE_FALLBACKS:
+            user_ref.set({"forecast_cache": {"key": cache_key, "result": result}}, merge=True)
+
+        return {**result, "cached": False}
+    except Exception as e:
+        print(f"Error building forecast: {e}")
+        return JSONResponse({"error": "Unable to build forecast"}, status_code=500)
 
 
 @app.get("/health")

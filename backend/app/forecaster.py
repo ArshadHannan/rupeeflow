@@ -1,0 +1,333 @@
+"""Spending forecast: last 3 months of spending -> next 12 months.
+
+Models, tried in order (all on the Hugging Face Space FORECAST_SPACE):
+1. Chronos-2 with Sri Lankan calendar factors per week (Poya days, festive
+   days, payday week). Best foundation model in the evaluation on real bank
+   data (docs/forecasting-notes.md, entry 16).
+2. Chronos-Bolt small, no factors (if Chronos-2 errors).
+3. Mean-based baseline (Space not configured, asleep, failing or too slow,
+   or history too short).
+
+Models are fed WEEKLY totals (13 weeks in, ~56 weeks out). Daily input was tried first and
+dropped: ~40% of days have no spending, so daily p10 was 0 (monthly p10 = 0)
+and summed daily medians fell well below the real monthly total.
+Weekly totals are rarely zero, and 56 weeks fits Chronos-Bolt's native
+64-step horizon (no autoregressive roll-out).
+
+Monthly ranges: the expected value (p50) is the sum of the weekly p50s (weeks
+split across months by days). The spread is combined in QUADRATURE:
+sqrt(sum of squared weekly spreads), treating weeks as independent. Adding the
+weekly p10/p90 directly (the first version) made bands 2-3x too wide (97-99%
+coverage vs an 80% target). Quadrature gave 80-86% in the evaluation notebook
+(docs/forecasting-notes.md, entries 12-13). Chronos returns quantiles,
+not samples, so exact monthly quantiles cannot be recovered.
+"""
+
+import calendar
+import json
+import math
+import os
+import statistics
+from concurrent.futures import TimeoutError as FutureTimeout
+from datetime import date, datetime, timedelta
+
+HISTORY_DAYS = 91  # 13 full weeks
+MIN_HISTORY_DAYS = 28
+MIN_CHRONOS_WEEKS = 7  # the Space rejects shorter series; baseline below this
+FORECAST_MONTHS = 12
+DAILY_MONTHS = 3  # daily p50 is returned for the rest of this month + this many months (dashboard chart)
+FORECAST_TIMEOUT_SECONDS = 60
+CHRONOS2_MODEL = "amazon/chronos-2"
+BOLT_MODEL = "amazon/chronos-bolt-small"
+Z_90 = 1.2816  # z-score of the 90th percentile
+
+# ---- Sri Lankan calendar factors (known in advance, counted per week) ----
+PAYDAY_DOM = 25  # typical Sri Lankan salary day
+FESTIVE_DAYS = {(4, 13), (4, 14), (12, 24), (12, 25), (12, 31), (1, 1)}  # Avurudu, Christmas, New Year
+SYNODIC_MONTH = 29.530588853
+REF_NEW_MOON = datetime(2000, 1, 6, 18, 14)  # UTC
+SL_OFFSET = timedelta(hours=5, minutes=30)
+
+# Fallback reasons caused by a temporary Space problem: such results are not
+# cached, so the next visit retries the better model.
+SPACE_UNAVAILABLE = "Chronos Space unavailable"
+CHRONOS2_UNAVAILABLE = "Chronos-2 unavailable"
+RETRYABLE_FALLBACKS = {SPACE_UNAVAILABLE, CHRONOS2_UNAVAILABLE}
+
+_forecast_client = None
+
+
+def is_chronos_configured() -> bool:
+    return bool(os.getenv("FORECAST_SPACE"))
+
+
+def _get_forecast_client():
+    global _forecast_client
+    if _forecast_client is None:
+        from gradio_client import Client
+
+        _forecast_client = Client(
+            os.getenv("FORECAST_SPACE"),
+            token=os.getenv("HF_TOKEN") or None,
+        )
+    return _forecast_client
+
+
+def receipt_amount(receipt: dict) -> float:
+    value = receipt.get("total_amount_value")
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(receipt.get("total_amount", "0")).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def receipt_date(receipt: dict) -> date | None:
+    try:
+        return date.fromisoformat(str(receipt.get("created_at", ""))[:10])
+    except ValueError:
+        return None
+
+
+def build_daily_history(
+    receipts: list[dict], today: date, first_receipt: date | None
+) -> list[float]:
+    """Daily totals for up to the last 91 days (13 weeks), ending yesterday.
+
+    Days before the user's first receipt are left out: they mean "no data",
+    not "spent nothing", and would drag the forecast towards zero.
+    """
+    end = today - timedelta(days=1)
+    start = end - timedelta(days=HISTORY_DAYS - 1)
+    if first_receipt and first_receipt > start:
+        start = first_receipt
+    if start > end:
+        return []
+
+    totals: dict[date, float] = {}
+    for receipt in receipts:
+        day = receipt_date(receipt)
+        if day and start <= day <= end:
+            totals[day] = totals.get(day, 0.0) + receipt_amount(receipt)
+
+    days = (end - start).days + 1
+    return [round(totals.get(start + timedelta(days=i), 0.0), 2) for i in range(days)]
+
+
+def to_weekly(daily: list[float]) -> list[float]:
+    """Full 7-day totals ending yesterday (oldest partial week dropped)."""
+    weeks = len(daily) // 7
+    tail = daily[len(daily) - weeks * 7:]
+    return [round(sum(tail[i * 7:(i + 1) * 7]), 2) for i in range(weeks)]
+
+
+def forecast_months(today: date) -> list[tuple[str, int, int]]:
+    """The next 12 full calendar months as (YYYY-MM, start offset, length).
+
+    Offsets count days from tomorrow (offset 0 = the first forecast day).
+    """
+    tomorrow = today + timedelta(days=1)
+    year, month = today.year, today.month
+    months = []
+    for _ in range(FORECAST_MONTHS):
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+        first = date(year, month, 1)
+        length = calendar.monthrange(year, month)[1]
+        months.append((f"{year:04d}-{month:02d}", (first - tomorrow).days, length))
+    return months
+
+
+def poya_days_between(start: date, end: date) -> set[date]:
+    """Full-moon (Poya) days in Sri Lanka time between start and end, inclusive.
+
+    Astronomical mean full moon; the officially declared Poya can differ by
+    about a day, which does not matter at weekly resolution.
+    """
+    origin = datetime(start.year, start.month, start.day)
+    k = int((origin - REF_NEW_MOON).days / SYNODIC_MONTH) - 1
+    out = set()
+    while True:
+        local = (REF_NEW_MOON + timedelta(days=(k + 0.5) * SYNODIC_MONTH) + SL_OFFSET).date()
+        if local > end:
+            return out
+        if local >= start:
+            out.add(local)
+        k += 1
+
+
+def week_factors(week_ends: list[date]) -> dict[str, list[int]]:
+    """Per-week factors for weeks ending on each date (the week = end-6 .. end)."""
+    poya = poya_days_between(min(week_ends) - timedelta(days=6), max(week_ends))
+    factors = {"poya_days": [], "festive_days": [], "payday_week": []}
+    for end in week_ends:
+        days = [end - timedelta(days=i) for i in range(7)]
+        factors["poya_days"].append(sum(d in poya for d in days))
+        factors["festive_days"].append(sum((d.month, d.day) in FESTIVE_DAYS for d in days))
+        factors["payday_week"].append(int(any(d.day == PAYDAY_DOM for d in days)))
+    return factors
+
+
+def baseline_daily(history: list[float], horizon: int) -> dict[str, list[float]]:
+    """Mean daily spend, flat across the horizon.
+
+    Its spread is the daily standard deviation. It is converted to a monthly
+    range in _monthly() via the sqrt-of-days rule, so it does not inflate the
+    way summed daily quantiles do.
+    """
+    mean = statistics.fmean(history)
+    return {"mean": [mean] * horizon, "std": statistics.pstdev(history)}
+
+
+def _check_shape(result, horizon: int) -> dict:
+    if isinstance(result, str):
+        result = json.loads(result)
+    if not all(len(result.get(k, [])) == horizon for k in ("p10", "p50", "p90")):
+        raise ValueError("Forecast Space returned an unexpected shape")
+    return result
+
+
+def _chronos2_weekly(weekly: list[float], today: date, horizon: int) -> dict[str, list[float]]:
+    """Chronos-2 with calendar factors. Weekly history ends yesterday."""
+    yesterday = today - timedelta(days=1)
+    past_ends = [yesterday - timedelta(days=7 * (len(weekly) - 1 - i)) for i in range(len(weekly))]
+    future_ends = [yesterday + timedelta(days=7 * (i + 1)) for i in range(horizon)]
+    payload = {
+        "target": weekly,
+        "past_covariates": week_factors(past_ends),
+        "future_covariates": week_factors(future_ends),
+    }
+    result = _get_forecast_client().predict(json.dumps(payload), api_name="/forecast_covariates")
+    return _check_shape(result, horizon)
+
+
+def _bolt_weekly(weekly: list[float], horizon: int) -> dict[str, list[float]]:
+    result = _get_forecast_client().predict(json.dumps(weekly), horizon, api_name="/forecast")
+    return _check_shape(result, horizon)
+
+
+def _aggregate(pred: dict, model: str, offset: int, length: int) -> tuple[float, float, float]:
+    """Expected value plus squared low/high spreads for days [offset, offset+length).
+
+    Spreads are returned squared so periods can be combined in quadrature
+    (a year = sqrt of the summed squared spreads of its months).
+    """
+    if model == "baseline":
+        p50 = sum(pred["mean"][offset:offset + length])
+        spread_sq = (Z_90 * pred["std"]) ** 2 * length  # daily std, independent days
+        return p50, spread_sq, spread_sq
+    p50 = lo_sq = hi_sq = 0.0
+    for week in range(offset // 7, (offset + length - 1) // 7 + 1):
+        days = min(offset + length, week * 7 + 7) - max(offset, week * 7)
+        weight = days / 7  # share of this week inside the period
+        p50 += weight * pred["p50"][week]
+        lo_sq += (weight * (pred["p50"][week] - pred["p10"][week])) ** 2
+        hi_sq += (weight * (pred["p90"][week] - pred["p50"][week])) ** 2
+    return p50, lo_sq, hi_sq
+
+
+def _range(p50: float, lo_sq: float, hi_sq: float) -> dict:
+    return {
+        "p10": round(max(0.0, p50 - math.sqrt(lo_sq))),
+        "p50": round(p50),
+        "p90": round(p50 + math.sqrt(hi_sq)),
+    }
+
+
+def _monthly(pred: dict, months: list[tuple[str, int, int]], model: str) -> tuple[list[dict], dict]:
+    """Monthly ranges plus the 12-month total (spreads combined in quadrature)."""
+    rows, total = [], [0.0, 0.0, 0.0]
+    for key, offset, length in months:
+        p50, lo_sq, hi_sq = _aggregate(pred, model, offset, length)
+        rows.append({"month": key, **_range(p50, lo_sq, hi_sq)})
+        total = [total[0] + p50, total[1] + lo_sq, total[2] + hi_sq]
+    return rows, _range(*total)
+
+
+def _daily_expected(pred: dict, model: str, today: date, days: int) -> list[dict]:
+    """Expected (p50) spend per day from tomorrow, for the dashboard's forecast line.
+
+    Chronos forecasts weekly totals; each week is spread evenly over its 7 days.
+    """
+    tomorrow = today + timedelta(days=1)
+    rows = []
+    for offset in range(days):
+        if model == "baseline":
+            value = pred["mean"][offset]
+        else:
+            value = pred["p50"][offset // 7] / 7
+        rows.append({"date": (tomorrow + timedelta(days=offset)).isoformat(), "p50": round(value, 2)})
+    return rows
+
+
+def build_forecast(receipts: list[dict], today: date | None = None) -> dict:
+    """Return the 12-month forecast for one user's receipts."""
+    today = today or date.today()
+    dated = [d for d in (receipt_date(r) for r in receipts) if d]
+    first_receipt = min(dated) if dated else None
+    history = build_daily_history(receipts, today, first_receipt)
+
+    base = {
+        "history_days": len(history),
+        "history_total": round(sum(history)),
+        "min_history_days": MIN_HISTORY_DAYS,
+    }
+    if len(history) < MIN_HISTORY_DAYS or sum(history) <= 0:
+        return {**base, "status": "insufficient_data", "model": None, "months": []}
+
+    months = forecast_months(today)
+    horizon = months[-1][1] + months[-1][2]
+    weekly = to_weekly(history)
+
+    model, fallback_reason = CHRONOS2_MODEL, None
+    if not is_chronos_configured():
+        model, fallback_reason = "baseline", "FORECAST_SPACE not configured"
+    elif len(weekly) < MIN_CHRONOS_WEEKS:
+        model, fallback_reason = "baseline", "short history"
+    else:
+        horizon_weeks = math.ceil(horizon / 7)
+        deadline = datetime.now() + timedelta(seconds=FORECAST_TIMEOUT_SECONDS)
+        try:
+            pred = _run_with_timeout(lambda: _chronos2_weekly(weekly, today, horizon_weeks), FORECAST_TIMEOUT_SECONDS)
+        except FutureTimeout:
+            # Same Space, so Bolt would time out too (asleep / GPU queue): go to the baseline.
+            print("Chronos-2 forecast timed out, using baseline")
+            model, fallback_reason = "baseline", SPACE_UNAVAILABLE
+        except Exception as e:  # endpoint missing, bad response, model error...
+            print(f"Chronos-2 forecast failed, trying Chronos-Bolt: {e}")
+            remaining = (deadline - datetime.now()).total_seconds()
+            try:
+                if remaining < 5:
+                    raise FutureTimeout()
+                pred = _run_with_timeout(lambda: _bolt_weekly(weekly, horizon_weeks), remaining)
+                model, fallback_reason = BOLT_MODEL, CHRONOS2_UNAVAILABLE
+            except Exception as e2:  # Space asleep, rate limited, bad response...
+                print(f"Chronos-Bolt forecast failed, using baseline: {e2!r}")
+                model, fallback_reason = "baseline", SPACE_UNAVAILABLE
+
+    if model == "baseline":
+        pred = baseline_daily(history, horizon)
+
+    rows, annual = _monthly(pred, months, model)
+    daily_days = months[DAILY_MONTHS - 1][1] + months[DAILY_MONTHS - 1][2]
+    return {
+        **base,
+        "status": "ok",
+        "model": model,
+        "fallback_reason": fallback_reason,
+        "months": rows,
+        "daily": _daily_expected(pred, model, today, daily_days),
+        "annual": annual,
+    }
+
+
+def _run_with_timeout(fn, seconds: float):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        return pool.submit(fn).result(timeout=seconds)
+    finally:
+        pool.shutdown(wait=False)
