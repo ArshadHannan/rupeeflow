@@ -2,11 +2,12 @@
 
 import { FormEvent, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { User, Wallet, Save } from "lucide-react";
+import { CalendarDays, User, Wallet, Save } from "lucide-react";
 import { useAccount } from "@/app/_lib/use-account";
+import { parseSalaryDay, SALARY_DAY_OPTIONS, salaryDayToValue } from "@/app/_lib/salary-day";
 import { Alert } from "@/app/_components/ui/alert";
 import { Button } from "@/app/_components/ui/button";
-import { Input } from "@/app/_components/ui/input";
+import { Input, Select } from "@/app/_components/ui/input";
 import { Card, CardTitle, CardDescription } from "@/app/_components/ui/card";
 
 type ProfileFormProps = {
@@ -20,7 +21,13 @@ function parseBudgetInput(value: string) {
 
 export function ProfileForm({ initialName, initialEmail }: ProfileFormProps) {
   const router = useRouter();
-  const { monthlyBudget, loading: budgetLoading, saveMonthlyBudget } = useAccount();
+  const {
+    monthlyBudget,
+    loading: budgetLoading,
+    salaryDay,
+    saveMonthlyBudget,
+    saveSalaryDay,
+  } = useAccount();
 
   const [name, setName] = useState(initialName);
   const [budgetInput, setBudgetInput] = useState("");
@@ -31,6 +38,12 @@ export function ProfileForm({ initialName, initialEmail }: ProfileFormProps) {
   const [profileSuccess, setProfileSuccess] = useState(false);
   const [budgetError, setBudgetError] = useState<string | null>(null);
   const [budgetSuccess, setBudgetSuccess] = useState(false);
+  // null = not edited yet: show the saved value.
+  const [salaryInput, setSalaryInput] = useState<string | null>(null);
+  const [savingSalary, setSavingSalary] = useState(false);
+  const [salaryError, setSalaryError] = useState<string | null>(null);
+  const [salarySuccess, setSalarySuccess] = useState(false);
+  const salaryValue = salaryInput ?? salaryDayToValue(salaryDay);
 
   useEffect(() => {
     if (monthlyBudget !== null) {
@@ -102,6 +115,29 @@ export function ProfileForm({ initialName, initialEmail }: ProfileFormProps) {
       setBudgetError(err instanceof Error ? err.message : "Failed to save budget.");
     } finally {
       setSavingBudget(false);
+    }
+  }
+
+  async function handleSalarySubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setSalaryError(null);
+    setSalarySuccess(false);
+
+    const parsed = parseSalaryDay(salaryValue);
+    if (parsed === null) {
+      setSalaryError("Choose when you usually get paid.");
+      return;
+    }
+
+    try {
+      setSavingSalary(true);
+      await saveSalaryDay(parsed);
+      setSalaryInput(null);
+      setSalarySuccess(true);
+    } catch (err) {
+      setSalaryError(err instanceof Error ? err.message : "Failed to save salary day.");
+    } finally {
+      setSavingSalary(false);
     }
   }
 
@@ -216,6 +252,52 @@ export function ProfileForm({ initialName, initialEmail }: ProfileFormProps) {
             type="submit"
           >
             Save budget
+          </Button>
+        </form>
+      </Card>
+
+      {/* Salary Day */}
+      <Card padding="lg" variant="elevated">
+        <div className="mb-5">
+          <div className="flex size-9 items-center justify-center rounded-[var(--radius-md)] bg-primary-soft text-primary">
+            <CalendarDays className="size-4" strokeWidth={1.75} />
+          </div>
+          <div className="mt-3">
+            <CardTitle>Salary day</CardTitle>
+            <CardDescription>
+              When you usually get paid. Spending often rises after payday, so your
+              spending forecast takes it into account.
+            </CardDescription>
+          </div>
+        </div>
+
+        <form className="space-y-4" onSubmit={handleSalarySubmit}>
+          <Select
+            disabled={budgetLoading}
+            label="Salary day"
+            onChange={(e) => {
+              setSalaryInput(e.target.value);
+              setSalarySuccess(false);
+            }}
+            options={SALARY_DAY_OPTIONS}
+            placeholder="When do you usually get paid?"
+            value={salaryValue}
+          />
+
+          {salaryError ? <Alert variant="error">{salaryError}</Alert> : null}
+          {salarySuccess ? (
+            <Alert variant="success">Salary day updated. Your forecast will use it from now on.</Alert>
+          ) : null}
+
+          <Button
+            className="w-full sm:w-auto"
+            disabled={budgetLoading}
+            leftIcon={<Save className="size-3.5" />}
+            loading={savingSalary}
+            size="md"
+            type="submit"
+          >
+            Save salary day
           </Button>
         </form>
       </Card>

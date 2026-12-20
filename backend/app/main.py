@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt, StrictStr
 import firebase_admin
 from firebase_admin import credentials, firestore
 from google.api_core import exceptions as gcp_exceptions
@@ -659,7 +659,17 @@ class SaveReceiptRequest(BaseModel):
 
 class SaveAccountRequest(BaseModel):
     userEmail: str
-    monthly_budget: float
+    monthly_budget: float | None = None
+    # Day of month the user is paid (1-31), "last" (last working day) or "none" (no regular salary).
+    salary_day: StrictInt | StrictStr | None = None  # strict: true/false are not days
+
+
+def _valid_salary_day(value) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return 1 <= value <= 31
+    return value in ("last", "none")
 
 
 FAKE_EXTRACTED_RECEIPT = {
@@ -711,14 +721,16 @@ async def get_forecast(
         fingerprint = sorted(
             (str(r.get("created_at", ""))[:10], receipt_amount(r)) for r in receipts
         )
+        user_data = user_ref.get().to_dict() or {}
+        salary_day = user_data.get("salary_day")  # payday factor; None = default (25th)
         cache_key = hashlib.sha1(
-            json.dumps(["v7", today.isoformat(), is_chronos_configured(), fingerprint]).encode()
+            json.dumps(["v8", today.isoformat(), is_chronos_configured(), salary_day, fingerprint]).encode()
         ).hexdigest()
-        cached = (user_ref.get().to_dict() or {}).get("forecast_cache") or {}
+        cached = user_data.get("forecast_cache") or {}
         if cached.get("key") == cache_key:
             return {**cached["result"], "cached": True}
 
-        result = build_forecast(receipts, today)
+        result = build_forecast(receipts, today, salary_day=salary_day)
         result["generated_at"] = datetime.utcnow().isoformat()
 
         # Don't cache a fallback caused by a Space failure, so the next visit retries Chronos-2.
@@ -940,15 +952,19 @@ async def get_account(
                 "exists": False,
                 "onboarded": False,
                 "monthly_budget": None,
+                "salary_day": None,
             }
 
         user_data = user_doc.to_dict() or {}
         monthly_budget = user_data.get("monthly_budget")
+        salary_day = user_data.get("salary_day")
 
         return {
             "exists": True,
-            "onboarded": monthly_budget is not None,
+            # Onboarding asks for both; users from before the salary-day question see it once.
+            "onboarded": monthly_budget is not None and salary_day is not None,
             "monthly_budget": monthly_budget,
+            "salary_day": salary_day,
         }
     except Exception as e:
         print(f"Error fetching account: {e}")
@@ -975,25 +991,42 @@ async def save_account(
             status_code=400,
         )
 
-    if account.monthly_budget <= 0:
+    if account.monthly_budget is None and account.salary_day is None:
+        return JSONResponse(
+            {"error": "Nothing to save", "saved": False},
+            status_code=400,
+        )
+
+    if account.monthly_budget is not None and account.monthly_budget <= 0:
         return JSONResponse(
             {"error": "Monthly budget must be greater than zero", "saved": False},
             status_code=400,
         )
 
-    try:
-        db.collection("users").document(account.userEmail).set(
-            {
-                "monthly_budget": account.monthly_budget,
-                "onboarded_at": datetime.utcnow().isoformat(),
-            },
-            merge=True,
+    if account.salary_day is not None and not _valid_salary_day(account.salary_day):
+        return JSONResponse(
+            {"error": "Salary day must be 1-31, \"last\" or \"none\"", "saved": False},
+            status_code=400,
         )
 
+    try:
+        user_ref = db.collection("users").document(account.userEmail)
+        update: dict = {}
+        if account.monthly_budget is not None:
+            update["monthly_budget"] = account.monthly_budget
+        if account.salary_day is not None:
+            update["salary_day"] = account.salary_day
+        user_data = user_ref.get().to_dict() or {}
+        if not user_data.get("onboarded_at"):
+            update["onboarded_at"] = datetime.utcnow().isoformat()
+        user_ref.set(update, merge=True)
+
+        merged = {**user_data, **update}
         return {
             "saved": True,
-            "onboarded": True,
-            "monthly_budget": account.monthly_budget,
+            "onboarded": merged.get("monthly_budget") is not None and merged.get("salary_day") is not None,
+            "monthly_budget": merged.get("monthly_budget"),
+            "salary_day": merged.get("salary_day"),
         }
     except Exception as e:
         print(f"Error saving account: {e}")

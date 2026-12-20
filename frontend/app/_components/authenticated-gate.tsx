@@ -14,7 +14,7 @@ type AuthenticatedGateProps = {
 };
 
 export function AuthenticatedGate({ children, user }: AuthenticatedGateProps) {
-  const { error, loading, onboarded, saveMonthlyBudget, saving } = useAccount();
+  const { completeOnboarding, error, loading, monthlyBudget, onboarded, saving } = useAccount();
 
   if (loading) {
     return (
@@ -38,7 +38,8 @@ export function AuthenticatedGate({ children, user }: AuthenticatedGateProps) {
     return (
       <OnboardingForm
         error={error}
-        onSubmit={saveMonthlyBudget}
+        initialBudget={monthlyBudget}
+        onSubmit={completeOnboarding}
         saving={saving}
       />
     );

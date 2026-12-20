@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser } from "@/lib/auth";
+import { isSalaryDay, type SalaryDay } from "@/app/_lib/salary-day";
 
 type FakeAccount = {
-  monthly_budget: number;
+  monthly_budget: number | null;
+  salary_day: SalaryDay | null;
   onboarded_at: string;
 };
 
@@ -65,14 +67,16 @@ export async function GET() {
           exists: false,
           onboarded: false,
           monthly_budget: null,
+          salary_day: null,
           data_source: "fake",
         });
       }
 
       return NextResponse.json({
         exists: true,
-        onboarded: true,
+        onboarded: account.monthly_budget !== null && account.salary_day !== null,
         monthly_budget: account.monthly_budget,
+        salary_day: account.salary_day,
         data_source: "fake",
       });
     }
@@ -129,25 +133,41 @@ export async function POST(request: NextRequest) {
 
   try {
     const body = await request.json();
-    const monthlyBudget = Number(body.monthly_budget);
+    // Either field can be saved on its own (profile page); onboarding sends both.
+    const hasBudget = body.monthly_budget !== undefined && body.monthly_budget !== null;
+    const hasSalaryDay = body.salary_day !== undefined && body.salary_day !== null;
+    const monthlyBudget = hasBudget ? Number(body.monthly_budget) : null;
+    const salaryDay: SalaryDay | null = hasSalaryDay ? body.salary_day : null;
 
-    if (!Number.isFinite(monthlyBudget) || monthlyBudget <= 0) {
+    if (!hasBudget && !hasSalaryDay) {
+      return NextResponse.json({ error: "Nothing to save." }, { status: 400 });
+    }
+
+    if (monthlyBudget !== null && (!Number.isFinite(monthlyBudget) || monthlyBudget <= 0)) {
       return NextResponse.json(
         { error: "Monthly budget must be greater than zero." },
         { status: 400 },
       );
     }
 
+    if (hasSalaryDay && !isSalaryDay(salaryDay)) {
+      return NextResponse.json({ error: "Choose a valid salary day." }, { status: 400 });
+    }
+
     if (shouldUseFakeData()) {
-      fakeAccounts.set(user.email, {
-        monthly_budget: monthlyBudget,
-        onboarded_at: new Date().toISOString(),
-      });
+      const previous = fakeAccounts.get(user.email);
+      const account: FakeAccount = {
+        monthly_budget: monthlyBudget ?? previous?.monthly_budget ?? null,
+        salary_day: salaryDay ?? previous?.salary_day ?? null,
+        onboarded_at: previous?.onboarded_at ?? new Date().toISOString(),
+      };
+      fakeAccounts.set(user.email, account);
 
       return NextResponse.json({
         saved: true,
-        onboarded: true,
-        monthly_budget: monthlyBudget,
+        onboarded: account.monthly_budget !== null && account.salary_day !== null,
+        monthly_budget: account.monthly_budget,
+        salary_day: account.salary_day,
         data_source: "fake",
       });
     }
@@ -165,7 +185,8 @@ export async function POST(request: NextRequest) {
       }),
       body: JSON.stringify({
         userEmail: user.email,
-        monthly_budget: monthlyBudget,
+        ...(monthlyBudget !== null ? { monthly_budget: monthlyBudget } : {}),
+        ...(salaryDay !== null ? { salary_day: salaryDay } : {}),
       }),
     });
 

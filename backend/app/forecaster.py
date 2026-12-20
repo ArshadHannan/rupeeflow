@@ -50,7 +50,7 @@ MIN_PROFILE_WEEKS = 4  # weekday shaping of the dashboard line needs this much h
 PROFILE_SHRINK = 0.2  # blend of the weekday profile with an even split
 
 # ---- Sri Lankan calendar factors (known in advance, counted per week) ----
-PAYDAY_DOM = 25  # typical Sri Lankan salary day
+PAYDAY_DOM = 25  # default salary day when the user has not set one (typical in Sri Lanka)
 FESTIVE_DAYS = {(4, 13), (4, 14), (12, 24), (12, 25), (12, 31), (1, 1)}  # Avurudu, Christmas, New Year
 SYNODIC_MONTH = 29.530588853
 REF_NEW_MOON = datetime(2000, 1, 6, 18, 14)  # UTC
@@ -166,15 +166,39 @@ def poya_days_between(start: date, end: date) -> set[date]:
         k += 1
 
 
-def week_factors(week_ends: list[date]) -> dict[str, list[int]]:
-    """Per-week factors for weeks ending on each date (the week = end-6 .. end)."""
+def is_payday(day: date, salary_day) -> bool:
+    """Whether `day` is the user's payday.
+
+    salary_day: 1-31 (a day past the month's end means its last day, e.g. 31 ->
+    28 Feb), "last" (last working day: last weekday of the month), or None (the
+    default, PAYDAY_DOM).
+    """
+    last = calendar.monthrange(day.year, day.month)[1]
+    if salary_day == "last":
+        payday = date(day.year, day.month, last)
+        while payday.weekday() >= 5:  # Saturday / Sunday
+            payday -= timedelta(days=1)
+        return day == payday
+    target = salary_day if isinstance(salary_day, int) and 1 <= salary_day <= 31 else PAYDAY_DOM
+    return day.day == min(target, last)
+
+
+def week_factors(week_ends: list[date], salary_day=None) -> dict[str, list[int]]:
+    """Per-week factors for weeks ending on each date (the week = end-6 .. end).
+
+    salary_day "none" (no regular salary) leaves the payday factor out entirely.
+    """
     poya = poya_days_between(min(week_ends) - timedelta(days=6), max(week_ends))
-    factors = {"poya_days": [], "festive_days": [], "payday_week": []}
+    factors = {"poya_days": [], "festive_days": []}
+    use_payday = salary_day != "none"
+    if use_payday:
+        factors["payday_week"] = []
     for end in week_ends:
         days = [end - timedelta(days=i) for i in range(7)]
         factors["poya_days"].append(sum(d in poya for d in days))
         factors["festive_days"].append(sum((d.month, d.day) in FESTIVE_DAYS for d in days))
-        factors["payday_week"].append(int(any(d.day == PAYDAY_DOM for d in days)))
+        if use_payday:
+            factors["payday_week"].append(int(any(is_payday(d, salary_day) for d in days)))
     return factors
 
 
@@ -197,15 +221,15 @@ def _check_shape(result, horizon: int) -> dict:
     return result
 
 
-def _chronos2_weekly(weekly: list[float], today: date, horizon: int) -> dict[str, list[float]]:
+def _chronos2_weekly(weekly: list[float], today: date, horizon: int, salary_day=None) -> dict[str, list[float]]:
     """Chronos-2 with calendar factors. Weekly history ends yesterday."""
     yesterday = today - timedelta(days=1)
     past_ends = [yesterday - timedelta(days=7 * (len(weekly) - 1 - i)) for i in range(len(weekly))]
     future_ends = [yesterday + timedelta(days=7 * (i + 1)) for i in range(horizon)]
     payload = {
         "target": weekly,
-        "past_covariates": week_factors(past_ends),
-        "future_covariates": week_factors(future_ends),
+        "past_covariates": week_factors(past_ends, salary_day),
+        "future_covariates": week_factors(future_ends, salary_day),
     }
     result = _get_forecast_client().predict(json.dumps(payload), api_name="/forecast_covariates")
     return _check_shape(result, horizon)
@@ -298,8 +322,11 @@ def _daily_expected(
     return rows
 
 
-def build_forecast(receipts: list[dict], today: date | None = None) -> dict:
-    """Return the 12-month forecast for one user's receipts."""
+def build_forecast(receipts: list[dict], today: date | None = None, salary_day=None) -> dict:
+    """Return the 12-month forecast for one user's receipts.
+
+    salary_day (from the user's profile) sets the payday factor for Chronos-2.
+    """
     today = today or date.today()
     dated = [d for d in (receipt_date(r) for r in receipts) if d]
     first_receipt = min(dated) if dated else None
@@ -324,7 +351,7 @@ def build_forecast(receipts: list[dict], today: date | None = None) -> dict:
         horizon_weeks = math.ceil(horizon / 7)
         deadline = datetime.now() + timedelta(seconds=FORECAST_TIMEOUT_SECONDS)
         try:
-            pred = _run_with_timeout(lambda: _chronos2_weekly(weekly, today, horizon_weeks), FORECAST_TIMEOUT_SECONDS)
+            pred = _run_with_timeout(lambda: _chronos2_weekly(weekly, today, horizon_weeks, salary_day), FORECAST_TIMEOUT_SECONDS)
         except FutureTimeout:
             # Same Space, so Bolt would time out too (asleep / GPU queue): go to the baseline.
             print("Chronos-2 forecast timed out, using baseline")

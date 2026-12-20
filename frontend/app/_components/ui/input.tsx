@@ -1,4 +1,10 @@
-import { forwardRef, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from "react";
+import {
+  forwardRef,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
+} from "react";
 
 type InputProps = InputHTMLAttributes<HTMLInputElement> & {
   label?: ReactNode;
@@ -76,3 +82,55 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(
 );
 
 Textarea.displayName = "Textarea";
+
+type SelectProps = SelectHTMLAttributes<HTMLSelectElement> & {
+  label?: ReactNode;
+  hint?: string;
+  error?: string;
+  options: { value: string; label: string }[];
+  placeholder?: string;
+};
+
+export const Select = forwardRef<HTMLSelectElement, SelectProps>(
+  ({ label, hint, error, options, placeholder, className = "", id, ...props }, ref) => {
+    const selectId =
+      id ??
+      (typeof label === "string"
+        ? label.toLowerCase().replace(/\s+/g, "-")
+        : undefined);
+
+    return (
+      <label className="block" htmlFor={selectId}>
+        {label ? (
+          <span className="mb-1.5 block text-xs font-medium uppercase tracking-wider text-text-secondary">
+            {label}
+          </span>
+        ) : null}
+        <select
+          ref={ref}
+          className={`h-9 cursor-pointer ${fieldStyles} ${error ? "border-destructive/50" : ""} ${className}`}
+          id={selectId}
+          {...props}
+        >
+          {placeholder ? (
+            <option disabled value="">
+              {placeholder}
+            </option>
+          ) : null}
+          {options.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        {error ? (
+          <p className="mt-1.5 text-xs text-destructive">{error}</p>
+        ) : hint ? (
+          <p className="mt-1.5 text-xs text-text-tertiary">{hint}</p>
+        ) : null}
+      </label>
+    );
+  },
+);
+
+Select.displayName = "Select";
