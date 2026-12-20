@@ -4,6 +4,7 @@ import { ChevronDown, Eye, Receipt as ReceiptIcon, Trash2, X } from "lucide-reac
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import type { Receipt } from "../../../_lib/use-receipts";
+import { formatAmount } from "../../../_lib/format-amount";
 import { useReceiptsRefresh } from "../../../_lib/receipts-refresh-context";
 import { Button } from "../../../_components/ui/button";
 import { Card } from "../../../_components/ui/card";
@@ -310,7 +311,7 @@ export default function ReceiptsTable({
                         </td>
                         <td className="px-5 py-3.5">
                           <span className="font-medium tabular-nums text-text-primary">
-                            {receipt.total_amount}
+                            {formatAmount(receipt.total_amount_value ?? receipt.total_amount)}
                           </span>
                         </td>
                         <td className="px-5 py-3.5 text-text-secondary">
@@ -501,7 +502,7 @@ function ReceiptDetailsModal({
                       {item.quantity}
                     </td>
                     <td className="px-4 py-3 text-right tabular-nums text-text-primary">
-                      {item.amount}
+                      {formatAmount(item.amount)}
                     </td>
                   </tr>
                 ))
@@ -546,7 +547,7 @@ function ReceiptDetailsModal({
                     : "text-text-primary"
                 }`}
               >
-                {value}
+                {formatAmount(value)}
               </p>
             </div>
           ))}

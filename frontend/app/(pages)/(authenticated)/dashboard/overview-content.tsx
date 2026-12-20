@@ -9,6 +9,7 @@ import {
   getPredictedEndOfMonthSpend,
   type DailyForecast,
 } from "../../../_lib/expense-chart-utils";
+import { formatAmount as formatStoredAmount } from "../../../_lib/format-amount";
 import { useAccount } from "../../../_lib/use-account";
 import { useForecast } from "../../../_lib/use-forecast";
 import { useReceipts } from "../../../_lib/use-receipts";
@@ -95,7 +96,9 @@ export default function OverviewContent({ userEmail }: OverviewContentProps) {
         latestReceipt?.store_name ||
         latestReceipt?.expense_name ||
         null,
-      latestAmount: latestReceipt?.total_amount || null,
+      latestAmount: latestReceipt
+        ? formatStoredAmount(latestReceipt.total_amount_value ?? latestReceipt.total_amount)
+        : null,
     };
   }, [receipts]);
 
