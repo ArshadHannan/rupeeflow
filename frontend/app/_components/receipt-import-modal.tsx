@@ -232,7 +232,7 @@ export default function ReceiptImportModal() {
       description={
         hasExtractedData
           ? "Review and edit the extracted values before saving."
-          : "Upload a receipt image to extract expense details."
+          : "Upload a receipt photo or PDF to extract expense details."
       }
       eyebrow="Receipt import"
       footer={
@@ -304,7 +304,7 @@ export default function ReceiptImportModal() {
                 Drag and drop a receipt
               </p>
               <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-text-tertiary">
-                JPEG, PNG, or WebP. One file at a time.
+                PDF, JPEG, PNG, or WebP. One file at a time.
               </p>
               <Button
                 className="mt-5"
