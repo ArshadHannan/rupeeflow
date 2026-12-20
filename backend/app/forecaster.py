@@ -10,7 +10,8 @@ Models, tried in order (all on the Hugging Face Space FORECAST_SPACE):
 
 Models are fed WEEKLY totals (up to 26 weeks in, ~56 weeks out). 26 weeks of
 context beat 13 in the real-data evaluation (docs/forecasting-notes.md, entry 16);
-users with less history use what they have (minimum MIN_CHRONOS_WEEKS). Daily input was tried first and
+no forecast is shown below MIN_HISTORY_DAYS (13 weeks): with less history
+Chronos-2 was less accurate than a plain average (entry 20). Daily input was tried first and
 dropped: ~40% of days have no spending, so daily p10 was 0 (monthly p10 = 0)
 and summed daily medians fell well below the real monthly total.
 Weekly totals are rarely zero, and 56 weeks fits Chronos-Bolt's native
@@ -34,8 +35,11 @@ from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import date, datetime, timedelta
 
 HISTORY_DAYS = 182  # 26 full weeks (about 6 months)
-MIN_HISTORY_DAYS = 28
-MIN_CHRONOS_WEEKS = 7  # the Space rejects shorter series; baseline below this
+# No forecast below 13 weeks (91 days, ~3 months): at 4-8 weeks Chronos-2 was
+# less accurate than a plain average (docs/forecasting-notes.md, entry 20), and
+# 3 months matches the interim report. The baseline is only a backup when the
+# Space is unavailable, never a stand-in for short history.
+MIN_HISTORY_DAYS = 91
 FORECAST_MONTHS = 12
 DAILY_MONTHS = 3  # daily p50 is returned for the rest of this month + this many months (dashboard chart)
 FORECAST_TIMEOUT_SECONDS = 60
@@ -316,8 +320,6 @@ def build_forecast(receipts: list[dict], today: date | None = None) -> dict:
     model, fallback_reason = CHRONOS2_MODEL, None
     if not is_chronos_configured():
         model, fallback_reason = "baseline", "FORECAST_SPACE not configured"
-    elif len(weekly) < MIN_CHRONOS_WEEKS:
-        model, fallback_reason = "baseline", "short history"
     else:
         horizon_weeks = math.ceil(horizon / 7)
         deadline = datetime.now() + timedelta(seconds=FORECAST_TIMEOUT_SECONDS)

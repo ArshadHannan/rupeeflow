@@ -712,7 +712,7 @@ async def get_forecast(
             (str(r.get("created_at", ""))[:10], receipt_amount(r)) for r in receipts
         )
         cache_key = hashlib.sha1(
-            json.dumps(["v6", today.isoformat(), is_chronos_configured(), fingerprint]).encode()
+            json.dumps(["v7", today.isoformat(), is_chronos_configured(), fingerprint]).encode()
         ).hexdigest()
         cached = (user_ref.get().to_dict() or {}).get("forecast_cache") or {}
         if cached.get("key") == cache_key:

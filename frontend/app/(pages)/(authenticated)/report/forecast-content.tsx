@@ -45,8 +45,11 @@ export default function ForecastContent() {
           <div>
             <CardTitle>12-month spending forecast</CardTitle>
             <CardDescription>
-              Needs at least {forecast.min_history_days} days of expenses. You have{" "}
-              {forecast.history_days} so far — keep adding receipts.
+              The forecast starts once you have {Math.round(forecast.min_history_days / 7)}{" "}
+              weeks (about 3 months) of expenses. You have{" "}
+              {Math.floor(forecast.history_days / 7)} week
+              {Math.floor(forecast.history_days / 7) === 1 ? "" : "s"} so far — keep
+              adding receipts.
             </CardDescription>
           </div>
         </CardHeader>
